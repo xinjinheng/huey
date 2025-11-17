@@ -16,6 +16,7 @@ from functools import wraps
 from huey import signals as S
 from huey.constants import EmptyData
 from huey.consumer import Consumer
+from huey.dag import DAGManager, DynamicPriorityManager
 from huey.exceptions import CancelExecution
 from huey.exceptions import ConfigurationError
 from huey.exceptions import HueyException
@@ -24,6 +25,8 @@ from huey.exceptions import RetryTask
 from huey.exceptions import TaskException
 from huey.exceptions import TaskLockedException
 from huey.registry import Registry
+from huey.resource_manager import ResourceManager
+from huey.ml_predictor import MLModelManager, SmartScheduler
 from huey.serializer import Serializer
 from huey.storage import BlackHoleStorage
 from huey.storage import FileStorage
@@ -129,6 +132,33 @@ class Huey(object):
         self._registry = Registry()
         self._signal = S.Signal()
         self._tasks_in_flight = set()
+        
+        # DAG and dynamic priority features
+        if hasattr(self._options, 'enable_dag') and self._options.enable_dag:
+            self.dag_manager = DAGManager(self)
+        else:
+            self.dag_manager = None
+        
+        # Resource management and ML features
+        if hasattr(self._options, 'enable_resources') and self._options.enable_resources:
+            self.resource_manager = ResourceManager(self)
+        else:
+            self.resource_manager = None
+
+        if hasattr(self._options, 'enable_ml_predictions') and self._options.enable_ml_predictions:
+            self.ml_model_manager = MLModelManager(self)
+        else:
+            self.ml_model_manager = None
+
+        if hasattr(self._options, 'enable_dynamic_priority') and self._options.enable_dynamic_priority:
+            self.priority_manager = DynamicPriorityManager(self, self.resource_manager, self.ml_model_manager)
+        else:
+            self.priority_manager = self._options.priority_manager if hasattr(self._options, 'priority_manager') else None
+
+        if hasattr(self._options, 'enable_smart_scheduler') and self._options.enable_smart_scheduler:
+            self.smart_scheduler = SmartScheduler(self)
+        else:
+            self.smart_scheduler = None
 
     def get_task_wrapper_class(self):
         return TaskWrapper
@@ -184,6 +214,80 @@ class Huey(object):
                 default_retry_delay=retry_delay,
                 default_priority=priority,
                 default_expires=expires,
+                **kwargs)
+        return decorator
+
+    def create_dag(self, dag_id):
+        """创建一个新的DAG（便捷方法）"""
+        return self.dag_manager.create_dag(dag_id)
+    
+    def add_task_to_dag(self, dag_id, task):
+        """将任务添加到DAG中（便捷方法）"""
+        return self.dag_manager.add_task_to_dag(dag_id, task)
+    
+    def validate_dag(self, dag_id):
+        """验证DAG是否有循环依赖（便捷方法）"""
+        return self.dag_manager.validate_dag(dag_id)
+    
+    def get_ready_tasks(self, dag_id):
+        """获取所有准备好执行的任务（便捷方法）"""
+        return self.dag_manager.get_ready_tasks(dag_id)
+    
+    def update_task_status(self, dag_id, task_id, status, result=None, error=None):
+        """更新任务状态（便捷方法）"""
+        return self.dag_manager.update_task_status(dag_id, task_id, status, result, error)
+    
+    def get_dag_status(self, dag_id):
+        """获取DAG的整体状态（便捷方法）"""
+        return self.dag_manager.get_dag_status(dag_id)
+    
+    def get_task(self, dag_id, task_id):
+        """获取DAG中的任务（便捷方法）"""
+        return self.dag_manager.get_task(dag_id, task_id)
+    
+    def delete_dag(self, dag_id):
+        """删除DAG（便捷方法）"""
+        return self.dag_manager.delete_dag(dag_id)
+    
+    def dag_task(self, retries=0, retry_delay=0, priority=None, context=False,
+                name=None, expires=None, dependencies=None, sla_level='medium',
+                deadline=None, resource_quota=None, group=None, task_type=None,
+                input_size=None, **kwargs):
+        """创建一个DAG任务"""
+        from huey.dag import DAGTask
+        
+        class DAGTaskWrapper(TaskWrapper):
+            task_base = DAGTask
+
+        TaskWrapper = DAGTaskWrapper
+        def decorator(func):
+            # 将依赖项转换为DAGTask实例
+            dag_dependencies = []
+            if dependencies:
+                for dep in dependencies:
+                    if isinstance(dep, TaskWrapper):
+                        # 如果依赖项是TaskWrapper实例，获取其内部的DAGTask
+                        dag_dependencies.append(dep.task)
+                    else:
+                        # 否则直接使用
+                        dag_dependencies.append(dep)
+            
+            return TaskWrapper(
+                self,
+                func.func if isinstance(func, TaskWrapper) else func,
+                context=context,
+                name=name,
+                default_retries=retries,
+                default_retry_delay=retry_delay,
+                default_priority=priority,
+                default_expires=expires,
+                dependencies=dag_dependencies,
+                sla_level=sla_level,
+                deadline=deadline,
+                resource_quota=resource_quota,
+                group=group,
+                task_type=task_type,
+                input_size=input_size,
                 **kwargs)
         return decorator
 
@@ -362,6 +466,9 @@ class Huey(object):
         if timestamp is None:
             timestamp = self._get_timestamp()
 
+        # 动态调整任务优先级
+        self.adjust_task_priority(task)
+
         if not self.ready_to_run(task, timestamp):
             self.add_schedule(task)
         elif self.is_revoked(task, timestamp, False):
@@ -373,6 +480,21 @@ class Huey(object):
         else:
             logger.info('Executing %s', task)
             self._emit(S.SIGNAL_EXECUTING, task)
+            
+            # 使用机器学习模型预测任务执行时间和失败风险
+            from huey.dag import DAGTask
+            if hasattr(task, 'task') and isinstance(task.task, DAGTask):
+                dag_task = task.task
+                
+                # 预测执行时间和失败风险
+                predicted_time = self.ml_model_manager.predict_execution_time(dag_task)
+                if predicted_time:
+                    dag_task.predicted_execution_time = predicted_time
+                
+                failure_risk = self.ml_model_manager.predict_failure_risk(dag_task)
+                if failure_risk:
+                    dag_task.predicted_failure_rate = failure_risk
+            
             return self._execute(task, timestamp)
 
     def _execute(self, task, timestamp):
@@ -387,6 +509,11 @@ class Huey(object):
         exception = None
         retry_eta = None
         task_value = None
+        
+        # 启动资源监控
+        from huey.dag import DAGTask
+        if hasattr(task, 'task') and isinstance(task.task, DAGTask):
+            self.resource_manager.start_task_monitoring(task.task)
 
         try:
             self._tasks_in_flight.add(task)
@@ -437,6 +564,19 @@ class Huey(object):
                 self.put_result(task.id, Error(error_data))
             elif task_value is not None or self.store_none:
                 self.put_result(task.id, task_value)
+
+        # 停止资源监控并记录执行数据
+        if hasattr(task, 'task') and isinstance(task.task, DAGTask):
+            self.resource_manager.stop_task_monitoring(task.task)
+            
+            # 更新DAG任务状态
+            if task.task.dag_id:
+                status = 'completed' if exception is None else 'failed'
+                self.dag_manager.update_task_status(task.task.dag_id, task.task.task_id, status, 
+                                                   result=task_value, error=exception)
+            
+            # 记录任务执行数据用于模型训练
+            self.ml_model_manager.log_task_execution(task.task)
 
         if self._post_execute:
             self._run_post_execute(task, task_value, exception)
@@ -542,6 +682,52 @@ class Huey(object):
 
     def restore_by_id(self, id):
         return self.restore(Task(id=id))
+
+    # DAG-related methods
+    def create_dag(self, dag_id):
+        """创建一个新的DAG"""
+        return self.dag_manager.create_dag(dag_id)
+
+    def add_task_to_dag(self, dag_id, task):
+        """将任务添加到DAG中"""
+        return self.dag_manager.add_task_to_dag(dag_id, task)
+
+    def validate_dag(self, dag_id):
+        """验证DAG是否有循环依赖"""
+        return self.dag_manager.validate_dag(dag_id)
+
+    def get_ready_tasks(self, dag_id):
+        """获取所有准备好执行的任务（依赖已完成）"""
+        return self.dag_manager.get_ready_tasks(dag_id)
+
+    def update_task_status(self, dag_id, task_id, status, result=None, error=None):
+        """更新任务状态"""
+        return self.dag_manager.update_task_status(dag_id, task_id, status, result, error)
+
+    def get_dag_status(self, dag_id):
+        """获取DAG的整体状态"""
+        return self.dag_manager.get_dag_status(dag_id)
+
+    def get_task(self, dag_id, task_id):
+        """获取DAG中的任务"""
+        return self.dag_manager.get_task(dag_id, task_id)
+
+    def delete_dag(self, dag_id):
+        """删除DAG"""
+        return self.dag_manager.delete_dag(dag_id)
+
+    # Dynamic priority methods
+    def calculate_dynamic_priority(self, task):
+        """根据任务属性和系统负载计算动态优先级"""
+        return self.priority_manager.calculate_dynamic_priority(task)
+
+    def adjust_task_priority(self, task):
+        """调整任务优先级"""
+        return self.priority_manager.adjust_task_priority(task)
+
+    def reorder_queue(self):
+        """根据动态优先级重新排序队列"""
+        return self.priority_manager.reorder_queue()
 
     def _check_revoked(self, revoke_id, timestamp=None, peek=True):
         """
@@ -825,6 +1011,26 @@ class TaskWrapper(object):
         # Dynamically create task class and register with Huey instance.
         self.task_class = self.create_task(func, context, name, **settings)
         self.huey._registry.register(self.task_class)
+
+    def depends_on(self, other_task):
+        """定义当前任务依赖于另一个任务"""
+        from huey.dag import DAGTask
+        
+        # 确保两个任务都是DAGTask类型
+        if not hasattr(self, 'task') or not isinstance(self.task, DAGTask):
+            raise ConfigurationError("depends_on only works with DAG tasks")
+        
+        if isinstance(other_task, TaskWrapper):
+            if not hasattr(other_task, 'task') or not isinstance(other_task.task, DAGTask):
+                raise ConfigurationError("depends_on only works with DAG tasks")
+            other_task = other_task.task
+        
+        if not isinstance(other_task, DAGTask):
+            raise ConfigurationError("depends_on only accepts DAGTask instances")
+        
+        # 添加依赖关系
+        self.task.add_dependency(other_task)
+        return self
 
     def unregister(self):
         return self.huey._registry.unregister(self.task_class)
