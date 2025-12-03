@@ -42,6 +42,11 @@ from huey.utils import time_clock
 from huey.utils import to_timestamp
 from huey.utils import utcnow
 
+# 导入监控和调度模块
+from huey.monitoring import ResourceMonitor, TaskResourceLimit, get_resource_template
+from huey.scheduler import DynamicScheduler, TaskResourceManager
+from huey.monitoring_api import MonitoringAPI, MonitoringDataPersistence
+
 
 logger = logging.getLogger('huey')
 _sentinel = object()
@@ -89,7 +94,20 @@ class Huey(object):
     def __init__(self, name='huey', results=True, store_none=False, utc=True,
                  immediate=False, serializer=None, compression=False,
                  use_zlib=False, immediate_use_memory=True, always_eager=None,
-                 storage_class=None, **storage_kwargs):
+                 storage_class=None,
+                 # 新增监控和调度配置参数
+                 enable_monitoring=False,
+                 resource_collection_interval=5,
+                 resource_aggregation_interval=30,
+                 resource_thresholds=None,
+                 monitoring_api_host='0.0.0.0',
+                 monitoring_api_port=8080,
+                 monitoring_api_username=None,
+                 monitoring_api_password=None,
+                 monitoring_persistence=None,
+                 enable_dynamic_scheduling=False,
+                 task_resource_manager=None,
+                 **storage_kwargs):
         if always_eager is not None:
             warnings.warn('"always_eager" parameter is deprecated, use '
                           '"immediate" instead', DeprecationWarning)
@@ -117,6 +135,35 @@ class Huey(object):
         if storage_class is not None:
             self.storage_class = storage_class
         self.storage = self.create_storage()
+
+        # 监控和调度配置
+        self.enable_monitoring = enable_monitoring
+        self.resource_collection_interval = resource_collection_interval
+        self.resource_aggregation_interval = resource_aggregation_interval
+        self.resource_thresholds = resource_thresholds or {
+            'cpu': 80,
+            'memory': 90,
+            'disk': 90,
+            'network': 1000  # MB/s
+        }
+        self.monitoring_api_host = monitoring_api_host
+        self.monitoring_api_port = monitoring_api_port
+        self.monitoring_api_username = monitoring_api_username
+        self.monitoring_api_password = monitoring_api_password
+        self.monitoring_persistence = monitoring_persistence
+        self.enable_dynamic_scheduling = enable_dynamic_scheduling
+        self.task_resource_manager = task_resource_manager
+
+        # 初始化监控和调度组件
+        self.resource_monitor = None
+        self.dynamic_scheduler = None
+        self.monitoring_api = None
+        self.task_resource_manager = task_resource_manager or TaskResourceManager()
+
+        if self.enable_monitoring:
+            self._init_monitoring()
+        if self.enable_dynamic_scheduling:
+            self._init_dynamic_scheduling()
 
         # Allow overriding the default TaskWrapper implementation.
         self.task_wrapper_class = self.get_task_wrapper_class()
@@ -172,7 +219,14 @@ class Huey(object):
         return Consumer(self, **options)
 
     def task(self, retries=0, retry_delay=0, priority=None, context=False,
-             name=None, expires=None, **kwargs):
+             name=None, expires=None,
+             # 新增任务资源限制参数
+             cpu_limit=None,
+             memory_limit=None,
+             io_limit=None,
+             execution_time_limit=None,
+             resource_template=None,
+             **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             return TaskWrapper(
@@ -184,6 +238,11 @@ class Huey(object):
                 default_retry_delay=retry_delay,
                 default_priority=priority,
                 default_expires=expires,
+                cpu_limit=cpu_limit,
+                memory_limit=memory_limit,
+                io_limit=io_limit,
+                execution_time_limit=execution_time_limit,
+                resource_template=resource_template,
                 **kwargs)
         return decorator
 
@@ -688,6 +747,35 @@ class Huey(object):
             revoke_on_timeout=revoke_on_timeout,
             preserve=preserve)
 
+    def _init_monitoring(self):
+        """初始化监控组件"""
+        self.resource_monitor = ResourceMonitor(
+            collection_interval=self.resource_collection_interval,
+            aggregation_interval=self.resource_aggregation_interval,
+            thresholds=self.resource_thresholds
+        )
+        
+        # 初始化监控API
+        self.monitoring_api = MonitoringAPI(
+            resource_monitor=self.resource_monitor,
+            scheduler=self.dynamic_scheduler,
+            host=self.monitoring_api_host,
+            port=self.monitoring_api_port,
+            username=self.monitoring_api_username,
+            password=self.monitoring_api_password
+        )
+        
+        # 初始化监控数据持久化
+        if self.monitoring_persistence:
+            self.monitoring_api.set_persistence(self.monitoring_persistence)
+
+    def _init_dynamic_scheduling(self):
+        """初始化动态调度组件"""
+        self.dynamic_scheduler = DynamicScheduler(
+            resource_monitor=self.resource_monitor,
+            task_resource_manager=self.task_resource_manager
+        )
+
 
 class Task(object):
     default_expires = None
@@ -697,7 +785,13 @@ class Task(object):
 
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
-                 on_complete=None, on_error=None, expires_resolved=None):
+                 on_complete=None, on_error=None, expires_resolved=None,
+                 # 新增任务资源限制参数
+                 cpu_limit=None,
+                 memory_limit=None,
+                 io_limit=None,
+                 execution_time_limit=None,
+                 resource_template=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -714,6 +808,22 @@ class Task(object):
 
         self.on_complete = on_complete
         self.on_error = on_error
+        
+        # 任务资源限制参数
+        self.cpu_limit = cpu_limit
+        self.memory_limit = memory_limit
+        self.io_limit = io_limit
+        self.execution_time_limit = execution_time_limit
+        self.resource_template = resource_template
+        
+        # 如果指定了资源模板，应用模板配置
+        if self.resource_template:
+            template = get_resource_template(self.resource_template)
+            if template:
+                self.cpu_limit = self.cpu_limit or template.get('cpu_limit')
+                self.memory_limit = self.memory_limit or template.get('memory_limit')
+                self.io_limit = self.io_limit or template.get('io_limit')
+                self.execution_time_limit = self.execution_time_limit or template.get('execution_time_limit')
 
     @property
     def data(self):
@@ -810,7 +920,14 @@ class TaskWrapper(object):
     task_base = Task
 
     def __init__(self, huey, func, retries=None, retry_delay=None,
-                 context=False, name=None, task_base=None, **settings):
+                 context=False, name=None, task_base=None,
+                 # 新增任务资源限制参数
+                 cpu_limit=None,
+                 memory_limit=None,
+                 io_limit=None,
+                 execution_time_limit=None,
+                 resource_template=None,
+                 **settings):
         self.__doc__ = getattr(func, '__doc__', None)
         self.huey = huey
         self.func = func
@@ -819,11 +936,17 @@ class TaskWrapper(object):
         self.context = context
         self.name = name
         self.settings = settings
+        # 任务资源限制参数
+        self.cpu_limit = cpu_limit
+        self.memory_limit = memory_limit
+        self.io_limit = io_limit
+        self.execution_time_limit = execution_time_limit
+        self.resource_template = resource_template
         if task_base is not None:
             self.task_base = task_base
 
         # Dynamically create task class and register with Huey instance.
-        self.task_class = self.create_task(func, context, name, **settings)
+        self.task_class = self.create_task(func, context, name, **settings)  # 保留原始的**settings
         self.huey._registry.register(self.task_class)
 
     def unregister(self):
@@ -911,7 +1034,12 @@ class TaskWrapper(object):
                                retries=kwargs.pop('retries', None),
                                retry_delay=kwargs.pop('retry_delay', None),
                                priority=kwargs.pop('priority', None),
-                               expires=kwargs.pop('expires', None))
+                               expires=kwargs.pop('expires', None),
+                               cpu_limit=kwargs.pop('cpu_limit', self.cpu_limit),
+                               memory_limit=kwargs.pop('memory_limit', self.memory_limit),
+                               io_limit=kwargs.pop('io_limit', self.io_limit),
+                               execution_time_limit=kwargs.pop('execution_time_limit', self.execution_time_limit),
+                               resource_template=kwargs.pop('resource_template', self.resource_template))
 
 
 class TaskLock(object):

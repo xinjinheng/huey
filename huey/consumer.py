@@ -321,6 +321,18 @@ class Consumer(object):
             # but it is referenced in the test-suite.
             self.worker_threads.append((worker, process))
 
+        # 启动资源监控（如果已启用）
+        if hasattr(self.huey, 'enable_monitoring') and self.huey.enable_monitoring and hasattr(self.huey, 'resource_monitor') and self.huey.resource_monitor:
+            self.huey.resource_monitor.start()
+            self._logger.info('Resource monitoring started')
+            
+            # 启动监控API（如果已启用）
+            if hasattr(self.huey, 'monitoring_api') and self.huey.monitoring_api:
+                self.huey.monitoring_api.start()
+                host = getattr(self.huey, 'monitoring_api_host', '0.0.0.0')
+                port = getattr(self.huey, 'monitoring_api_port', 8000)
+                self._logger.info(f'Monitoring API started on http://{host}:{port}')
+
     def flush_locks(self, *names):
         self._logger.debug('Flushing locks before starting up.')
         flushed = self.huey.flush_locks(*names)
@@ -429,6 +441,16 @@ class Consumer(object):
                 self._logger.info('All workers have stopped.')
         else:
             self._logger.info('Shutting down')
+        
+        # 停止资源监控（如果已启用）
+        if hasattr(self.huey, 'enable_monitoring') and self.huey.enable_monitoring and hasattr(self.huey, 'resource_monitor') and self.huey.resource_monitor:
+            self.huey.resource_monitor.stop()
+            self._logger.info('Resource monitoring stopped')
+            
+            # 停止监控API（如果已启用）
+            if hasattr(self.huey, 'monitoring_api') and self.huey.monitoring_api:
+                self.huey.monitoring_api.stop()
+                self._logger.info('Monitoring API stopped')
 
     def run(self):
         """

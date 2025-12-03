@@ -1,0 +1,18 @@
+# Huey 监控与资源限制功能依赖
+
+# 系统资源监控
+psutil>=5.9.0
+
+# Web 框架（用于监控API）
+flask>=2.0.0
+
+# 可选：InfluxDB 持久化
+influxdb-client>=1.30.0
+
+# 可选：Prometheus 持久化
+prometheus-client>=0.14.0
+
+# 测试依赖
+pytest>=6.0.0
+pytest-cov>=2.0.0
+mock>=4.0.0
