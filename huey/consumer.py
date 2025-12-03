@@ -23,6 +23,7 @@ from huey.constants import WORKER_THREAD
 from huey.constants import WORKER_TYPES
 from huey.exceptions import ConfigurationError
 from huey.utils import time_clock
+from huey.contrib.resource_monitor import ResourceMonitor, TaskResourceLimiter
 
 
 class ConsumerStopped(Exception): pass
@@ -118,9 +119,18 @@ class Worker(BaseProcess):
             if task is not None:
                 self.delay = self.default_delay
                 try:
+                    # 检查任务资源限制
+                    if hasattr(task, 'resource_limits') and task.resource_limits:
+                        limiter = TaskResourceLimiter(task.resource_limits)
+                        if not limiter.can_execute():
+                            self._logger.warning('Task %s cannot be executed due to resource limits', task.id)
+                            # 这里可以选择将任务重新排队或跳过
+                            # 暂时先跳过任务执行
+                            return
+                    
                     self.huey.execute(task, now)
                 except Exception as exc:
-                    self._logger.exception('Unhandled error during execution '
+                    self._logger.exception('Unhandled error during execution ' 
                                            'of task %s.', task.id)
             elif not self.huey.storage.blocking:
                 self.sleep()
@@ -258,7 +268,8 @@ class Consumer(object):
                  backoff=1.15, max_delay=10.0, scheduler_interval=1,
                  worker_type=WORKER_THREAD, check_worker_health=True,
                  health_check_interval=10, flush_locks=False,
-                 extra_locks=None):
+                 extra_locks=None, enable_resource_monitor=False,
+                 resource_monitor_interval=5, resource_thresholds=None):
 
         self._logger = logging.getLogger('huey.consumer')
         if huey.immediate:
@@ -299,6 +310,12 @@ class Consumer(object):
         self._restart = False
         self._graceful = True
         self.stop_flag = self.environment.get_stop_flag()
+
+        # 初始化资源监控模块
+        self.enable_resource_monitor = enable_resource_monitor
+        self.resource_monitor_interval = resource_monitor_interval
+        self.resource_thresholds = resource_thresholds or {}
+        self.resource_monitor = None
 
         # In the event the consumer was killed while running a task that held
         # a lock, this ensures that all locks are flushed before starting.
@@ -400,6 +417,17 @@ class Consumer(object):
 
         self._logger.info('\n'.join(msg))
 
+        # 启动资源监控模块（如果启用）
+        if self.enable_resource_monitor:
+            self._logger.info('Starting resource monitor...')
+            self.resource_monitor = ResourceMonitor(
+                node_id=f'consumer-{os.getpid()}',
+                collect_interval=self.resource_monitor_interval,
+                thresholds=self.resource_thresholds,
+                logger=self._logger
+            )
+            self.resource_monitor.start()
+
         # Start the scheduler and workers.
         self.scheduler.start()
         for _, worker_process in self.worker_threads:
@@ -416,6 +444,13 @@ class Consumer(object):
         executing any tasks they might be currently working on.
         """
         self.stop_flag.set()
+        
+        # 停止资源监控模块（如果已启动）
+        if self.resource_monitor:
+            self._logger.info('Stopping resource monitor...')
+            self.resource_monitor.stop()
+            self.resource_monitor = None
+
         if graceful:
             self._logger.info('Shutting down gracefully...')
             try:

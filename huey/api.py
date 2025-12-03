@@ -89,18 +89,25 @@ class Huey(object):
     def __init__(self, name='huey', results=True, store_none=False, utc=True,
                  immediate=False, serializer=None, compression=False,
                  use_zlib=False, immediate_use_memory=True, always_eager=None,
-                 storage_class=None, **storage_kwargs):
+                 storage_class=None, resource_monitor_config=None, 
+                 default_task_resource_limits=None, **storage_kwargs):
         if always_eager is not None:
-            warnings.warn('"always_eager" parameter is deprecated, use '
+            warnings.warn('"always_eager" parameter is deprecated, use ' 
                           '"immediate" instead', DeprecationWarning)
             immediate = always_eager
 
         invalid = [p for p in self._deprecated_params
                    if storage_kwargs.pop(p, None) is not None]
         if invalid:
-            warnings.warn('the following Huey initialization arguments are no '
+            warnings.warn('the following Huey initialization arguments are no ' 
                           'longer supported: %s' % ', '.join(invalid),
                           DeprecationWarning)
+        
+        # 处理资源监控配置参数
+        if resource_monitor_config is not None:
+            self.resource_monitor_config = resource_monitor_config
+        if default_task_resource_limits is not None:
+            self.default_task_resource_limits = default_task_resource_limits
 
         self.name = name
         self.results = results
@@ -129,6 +136,10 @@ class Huey(object):
         self._registry = Registry()
         self._signal = S.Signal()
         self._tasks_in_flight = set()
+        
+        # 资源监控相关配置
+        self.resource_monitor_config = storage_kwargs.pop('resource_monitor_config', None) or {}
+        self.default_task_resource_limits = storage_kwargs.pop('default_task_resource_limits', None) or {}
 
     def get_task_wrapper_class(self):
         return TaskWrapper
@@ -172,9 +183,21 @@ class Huey(object):
         return Consumer(self, **options)
 
     def task(self, retries=0, retry_delay=0, priority=None, context=False,
-             name=None, expires=None, **kwargs):
+             name=None, expires=None, cpu_limit=None, memory_limit=None, 
+             time_limit=None, resource_template=None, **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
+            # 合并默认任务资源限制与具体任务设置
+            task_resource_limits = dict(self.default_task_resource_limits)
+            if cpu_limit is not None:
+                task_resource_limits['cpu_limit'] = cpu_limit
+            if memory_limit is not None:
+                task_resource_limits['memory_limit'] = memory_limit
+            if time_limit is not None:
+                task_resource_limits['time_limit'] = time_limit
+            if resource_template is not None:
+                task_resource_limits['resource_template'] = resource_template
+            
             return TaskWrapper(
                 self,
                 func.func if isinstance(func, TaskWrapper) else func,
@@ -184,6 +207,7 @@ class Huey(object):
                 default_retry_delay=retry_delay,
                 default_priority=priority,
                 default_expires=expires,
+                resource_limits=task_resource_limits,
                 **kwargs)
         return decorator
 
@@ -694,10 +718,12 @@ class Task(object):
     default_priority = None
     default_retries = 0
     default_retry_delay = 0
+    default_resource_limits = None
 
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
-                 on_complete=None, on_error=None, expires_resolved=None):
+                 on_complete=None, on_error=None, expires_resolved=None,
+                 resource_limits=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -714,6 +740,9 @@ class Task(object):
 
         self.on_complete = on_complete
         self.on_error = on_error
+        
+        # 资源限制相关属性
+        self.resource_limits = resource_limits or self.default_resource_limits or {}
 
     @property
     def data(self):
@@ -788,6 +817,12 @@ class Task(object):
         return self
 
     def execute(self):
+        # 执行资源限制检查
+        if self.resource_limits:
+            # 这里我们会在实际执行任务时进行更详细的资源限制检查
+            pass
+            
+        # 实际执行任务
         # Implementation provided by subclass, see: TaskWrapper.create_task().
         raise NotImplementedError
 
