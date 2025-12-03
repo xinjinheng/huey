@@ -14,3 +14,16 @@ from huey.api import SqliteHuey
 from huey.api import crontab
 from huey.exceptions import CancelExecution
 from huey.exceptions import RetryTask
+
+# 监控模块
+try:
+    from huey.monitor import (
+        ResourceMonitor,
+        TaskLimiter,
+        SchedulerOptimizer,
+        MonitorAPI,
+        MonitorConfig,
+    )
+    from huey.monitor.manager import MonitorManager
+except ImportError:
+    pass

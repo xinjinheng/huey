@@ -29,6 +29,10 @@ huey supports:
 * task expiration
 * task locking
 * task pipelines and chains
+* node resource monitoring and alerting
+* task-level resource limits (CPU, memory, execution time)
+* dynamic task scheduling optimization
+* monitoring API with Prometheus support
 
 .. image:: http://i.imgur.com/2EpRs.jpg
 
