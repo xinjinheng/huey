@@ -9,6 +9,7 @@ with open(os.path.join(os.path.dirname(__file__), 'README.rst')) as fh:
 extras_require = {
     'backends': ['redis>=3.0.0'],
     'redis': ['redis>=3.0.0'],
+    'monitor': ['psutil>=5.0.0', 'flask>=2.0.0', 'prometheus-client>=0.14.0'],
 }
 
 setup(

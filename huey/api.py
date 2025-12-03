@@ -89,11 +89,20 @@ class Huey(object):
     def __init__(self, name='huey', results=True, store_none=False, utc=True,
                  immediate=False, serializer=None, compression=False,
                  use_zlib=False, immediate_use_memory=True, always_eager=None,
-                 storage_class=None, **storage_kwargs):
+                 storage_class=None, monitor_enabled=False, **kwargs):
         if always_eager is not None:
             warnings.warn('"always_eager" parameter is deprecated, use '
                           '"immediate" instead', DeprecationWarning)
             immediate = always_eager
+
+        # 分离监控配置参数和存储配置参数
+        monitor_kwargs = {}
+        storage_kwargs = {}
+        for key, value in kwargs.items():
+            if key.startswith('monitor_'):
+                monitor_kwargs[key] = value
+            else:
+                storage_kwargs[key] = value
 
         invalid = [p for p in self._deprecated_params
                    if storage_kwargs.pop(p, None) is not None]
@@ -129,6 +138,18 @@ class Huey(object):
         self._registry = Registry()
         self._signal = S.Signal()
         self._tasks_in_flight = set()
+
+        # Initialize monitor
+        self.monitor = None
+        if monitor_enabled:
+            try:
+                from huey.monitor.manager import MonitorManager
+                self.monitor = MonitorManager(self, **monitor_kwargs)
+                self.monitor.start()
+            except ImportError as e:
+                warnings.warn(f"Failed to import monitor module: {e}")
+            except Exception as e:
+                warnings.warn(f"Failed to start monitor: {e}")
 
     def get_task_wrapper_class(self):
         return TaskWrapper
@@ -173,6 +194,13 @@ class Huey(object):
 
     def task(self, retries=0, retry_delay=0, priority=None, context=False,
              name=None, expires=None, **kwargs):
+        # 如果监控系统已启用，使用带资源限制的任务装饰器
+        if self.monitor:
+            return self.monitor.task(
+                retries=retries, retry_delay=retry_delay, priority=priority,
+                context=context, name=name, expires=expires, **kwargs)
+        
+        # 否则使用原始的任务装饰器
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             return TaskWrapper(
@@ -190,6 +218,14 @@ class Huey(object):
     def periodic_task(self, validate_datetime, retries=0, retry_delay=0,
                       priority=None, context=False, name=None, expires=None,
                       **kwargs):
+        # 如果监控系统已启用，使用带资源限制的周期性任务装饰器
+        if self.monitor:
+            return self.monitor.periodic_task(
+                validate_datetime, retries=retries, retry_delay=retry_delay,
+                priority=priority, context=context, name=name, expires=expires,
+                **kwargs)
+        
+        # 否则使用原始的周期性任务装饰器
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             def method_validate(self, timestamp):
